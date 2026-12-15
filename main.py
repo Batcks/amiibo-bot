@@ -11,8 +11,11 @@ from threading import Thread
 import time
 
 TOKEN = os.getenv('DISCORD_TOKEN')
-URL_GAME = 'https://www.game.es/buscar/amiibo'
-URL_API = 'https://www.game.es/api/search'
+RUTA_CATALOGO = '/consolas-y-videojuegos/nintendo/figuras-amiibo'
+URL_GAME = f'https://www.game.es{RUTA_CATALOGO}?STOCKAVAILABILITY=Disponible'
+URL_API = 'https://www.game.es/api/resolve-path'
+ITEMS_POR_PAGINA = 60  # con 60 cabe todo el catálogo disponible en 1 sola petición
+MAX_PAGINAS = 10  # límite de seguridad por si totalItems no llega o es inconsistente
 ARCHIVO_COLECCION = 'mi_coleccion.json'
 ARCHIVO_ULTIMO_CATALOGO = 'ultimo_catalogo.json'
 UMBRAL_ALERTA = 14.99
@@ -205,90 +208,69 @@ async def cerrar_sesion_http():
 # --------------------------------
 
 
-async def obtener_catalogo_api():
-    url = URL_API
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36',
-        'Content-Type': 'application/json; charset=UTF-8',
-        'Accept': 'application/json, text/javascript, */*; q=0.01',
-        'X-Requested-With': 'XMLHttpRequest',
-        'Referer': URL_GAME
-    }
-
-    todos_los_productos = []
-    pagina = 0
-    total_resultados = None  # se rellena con lo que devuelva la propia API
-    total_paginas = None
-
-    session = await obtener_sesion_http()
-
-    # 1. Llamada inicial: carga la página y establece las cookies de sesión
-    #    que luego se envían automáticamente en los POST (cookie jar de aiohttp).
+def _parsear_precio(precio_raw):
+    """Convierte un precio recibido de la API a float positivo, o usa PRECIO_POR_DEFECTO."""
     try:
-        resp_inicial = await session.get(URL_GAME, headers={'User-Agent': headers['User-Agent']})
-        resp_inicial.release()
-        if resp_inicial.status != 200:
-            print(f"[catalogo] aviso: la carga inicial devolvió status {resp_inicial.status}", flush=True)
-    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-        print(f"[catalogo] error en la petición inicial: {e}", flush=True)
+        precio = float(precio_raw) if precio_raw is not None else PRECIO_POR_DEFECTO
+        return precio if precio > 0 else PRECIO_POR_DEFECTO
+    except (TypeError, ValueError):
+        return PRECIO_POR_DEFECTO
 
-    # 2. Bucle de paginación siguiendo el contrato real de la API:
-    #    - Página 0: solo los campos base, FirstSearch siempre False.
-    #    - Página 1+: se añaden CurrentProducts/HotProducts/TotalResults/
-    #      TotalPages, reenviando los valores que la propia API devolvió
-    #      en la respuesta anterior (no valores inventados).
-    #    - Se para cuando ya se han acumulado TotalResults productos.
-    while True:
-        payload = {
-            "MinPrice": None,
-            "MaxPrice": None,
-            "Head": "amiibo",
-            "SKU": "",
-            "Order": 7,
-            "CategoryFilter": [],
-            "Category": None,
-            "TotalPages": None,
-            "FirstSearch": False,
-            "Page": pagina
-        }
 
-        if pagina > 0:
-            payload["CurrentProducts"] = len(todos_los_productos)
-            payload["HotProducts"] = 0
-            payload["TotalResults"] = total_resultados
-            payload["TotalPages"] = total_paginas
+def normalizar_pagina_api(datos):
+    """Valida una respuesta JSON de /api/resolve-path y la normaliza a una
+    lista intermedia de dicts {nombre, link, precio, reacondicionado, sku}
+    junto con total_resultados."""
+    if not isinstance(datos, dict) or datos.get("success") is False:
+        mensaje = datos.get("message") if isinstance(datos, dict) else "la respuesta no es un objeto JSON"
+        raise ValueError(f"Respuesta inesperada de la API: {mensaje}")
 
+    data = datos.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise ValueError("La respuesta de la API no contiene 'data.items'")
+
+    paginacion = data.get("pagination")
+    total_resultados = None
+    if isinstance(paginacion, dict) and paginacion.get("totalItems") is not None:
         try:
-            async with session.post(url, headers=headers, json=payload) as response:
-                if response.status != 200:
-                    print(f"[catalogo] página {pagina}: status {response.status}, se para la paginación", flush=True)
-                    break
-                datos = await response.json(content_type=None)
-        except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError) as e:
-            print(f"[catalogo] error en página {pagina}: {e}", flush=True)
-            break
+            total_resultados = int(paginacion["totalItems"])
+        except (TypeError, ValueError):
+            total_resultados = None
 
-        productos_pagina = datos.get("Products", [])
-        if not productos_pagina:
-            break
+    productos = []
+    for item in data["items"]:
+        if not isinstance(item, dict):
+            continue
 
-        todos_los_productos.extend(productos_pagina)
-        total_resultados = datos.get("TotalResults", total_resultados)
-        total_paginas = datos.get("TotalPages", total_paginas)
+        # Defensa extra por si la API ignorase el filtro STOCKAVAILABILITY=Disponible
+        disponibilidad = item.get("availability")
+        if disponibilidad is not None and disponibilidad != "available":
+            continue
 
-        if total_resultados is not None and len(todos_los_productos) >= total_resultados:
-            break
+        nombre = (item.get("title") or "").strip()
+        if not nombre:
+            continue
 
-        pagina += 1
-        if pagina > 10:  # límite de seguridad por si TotalResults no llega o es inconsistente
-            print("[catalogo] aviso: se alcanzó el límite de seguridad de páginas", flush=True)
-            break
+        tags = item.get("tags") if isinstance(item.get("tags"), dict) else {}
+        es_reacondicionado = (
+            "reacondicionado" in nombre.lower()
+            or bool(tags.get("refurbished"))
+        )
 
-        await asyncio.sleep(0.3)  # pequeña pausa para no golpear la API de golpe
+        productos.append({
+            "sku": item.get("sku"),
+            "nombre": nombre,
+            "link": formatear_link(item.get("url")),
+            "precio": _parsear_precio(item.get("price")),
+            "reacondicionado": es_reacondicionado,
+        })
 
-    print(f"[catalogo] productos totales obtenidos: {len(todos_los_productos)} (API reporta TotalResults={total_resultados})", flush=True)
+    return productos, total_resultados
 
-    # 3. Procesamos los datos extraídos
+
+def procesar_catalogo(productos):
+    """Clasifica y formatea una lista normalizada de dicts {nombre, link, precio}
+    manteniendo el contrato de salida esperado por los comandos de Discord."""
     coleccion = [c.lower() for c in cargar_coleccion()]
     catalogo_actual = {}
 
@@ -297,28 +279,22 @@ async def obtener_catalogo_api():
     tengo_smash = 0
     no_tengo_smash = 0
 
-    for producto in todos_los_productos:
-        nombre = producto.get('Name')
+    for producto in productos:
+        nombre = producto.get("nombre")
         if not nombre:
             continue
 
         nombre_lower = nombre.lower()
         categoria = determinar_categoria(nombre_lower)
-        es_reacondicionado = "reacondicionado" in nombre_lower
+        es_reacondicionado = (
+            "reacondicionado" in nombre_lower
+            or bool(producto.get("reacondicionado", False))
+        )
         # La colección (y por tanto el tachado) solo aplica a Smash.
         lo_tengo = categoria == CATEGORIA_COLECCIONABLE and any(item in nombre_lower for item in coleccion)
 
-        link_parcial = producto.get('Navigation', '')
-        link = f"https://www.game.es/{link_parcial}" if link_parcial else None
-
-        ofertas = producto.get('Offers', [])
-        precio_num = PRECIO_POR_DEFECTO
-        if ofertas:
-            try:
-                precio_num = float(ofertas[0].get('SellPrice') or PRECIO_POR_DEFECTO)
-            except (TypeError, ValueError):
-                precio_num = PRECIO_POR_DEFECTO
-
+        link = formatear_link(producto.get("link"))
+        precio_num = _parsear_precio(producto.get("precio", PRECIO_POR_DEFECTO))
         precio_str = f"{precio_num:.2f}".replace('.', ',')
 
         mostrar_alerta = categoria == CATEGORIA_CON_ALERTA and not es_reacondicionado
@@ -358,6 +334,87 @@ async def obtener_catalogo_api():
         "categorias": listas,
         "catalogo_actual": catalogo_actual,
     }
+
+
+async def _consultar_pagina_api(session, headers, pagina):
+    """Solicita y valida una página de /api/resolve-path."""
+    params = {
+        "path": RUTA_CATALOGO,
+        "page": pagina,
+        "itemsPerPage": ITEMS_POR_PAGINA,
+        "STOCKAVAILABILITY": "Disponible",
+    }
+    async with session.get(URL_API, headers=headers, params=params) as response:
+        if response.status != 200:
+            raise ValueError(f"status {response.status}")
+        datos = await response.json(content_type=None)
+
+    productos_pagina, total_pagina = normalizar_pagina_api(datos)
+    return productos_pagina, total_pagina, len(datos["data"]["items"])
+
+
+async def obtener_catalogo_api():
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept': 'application/json',
+        'Referer': URL_GAME,
+    }
+
+    todos_los_productos = []
+    claves_vistas = set()
+    acumulados_brutos = 0
+    pagina = 1
+    total_resultados = None  # se rellena con data.pagination.totalItems
+    hubo_pagina_valida = False
+
+    session = await obtener_sesion_http()
+
+    # GAME.es migró a Next.js: ahora /buscar/amiibo redirige a la categoría
+    # y la paginación consulta GET /api/resolve-path directamente en JSON,
+    # sin necesidad de cargar la página HTML previa ni hacer POST a /api/search.
+    while True:
+        try:
+            productos_pagina, total_pagina, items_brutos = await _consultar_pagina_api(
+                session, headers, pagina
+            )
+        except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError, ValueError) as e:
+            print(f"[catalogo] error en página {pagina}: {e}", flush=True)
+            await cerrar_sesion_http()
+            if not hubo_pagina_valida:
+                raise RuntimeError(f"Error consultando el catálogo en página {pagina}: {e}") from e
+            break
+
+        hubo_pagina_valida = True
+        if items_brutos == 0:
+            break
+
+        acumulados_brutos += items_brutos
+        if total_pagina is not None:
+            total_resultados = total_pagina
+
+        for prod in productos_pagina:
+            clave_dedup = prod["sku"] or (prod["nombre"], prod["link"])
+            if clave_dedup not in claves_vistas:
+                claves_vistas.add(clave_dedup)
+                todos_los_productos.append(prod)
+
+        if total_resultados is not None and acumulados_brutos >= total_resultados:
+            break
+
+        pagina += 1
+        if pagina > MAX_PAGINAS:
+            print("[catalogo] aviso: se alcanzó el límite de seguridad de páginas", flush=True)
+            break
+
+        await asyncio.sleep(0.3)  # pequeña pausa para no golpear la API de golpe
+
+    print(
+        f"[catalogo] productos disponibles obtenidos: {len(todos_los_productos)} "
+        f"(API reporta totalItems={total_resultados})",
+        flush=True,
+    )
+
+    return procesar_catalogo(todos_los_productos)
 
 
 def detectar_cambios(catalogo_actual):
