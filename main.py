@@ -680,10 +680,18 @@ async def antes_de_vigilar():
 
 @bot.event
 async def on_ready():
-    await bot.tree.sync()
+    # Solo iniciamos la tarea en segundo plano si no está corriendo
     if not vigilar_catalogo.is_running():
         vigilar_catalogo.start()
     print(f'Bot conectado como {bot.user}', flush=True)
+
+# Comando manual para sincronizar (solo funciona si lo ejecutas tú)
+@bot.command()
+@commands.is_owner()
+async def sync(ctx):
+    synced = await bot.tree.sync()
+    await ctx.send(f'Sincronizados {len(synced)} comandos globalmente.')
+
 if __name__ == '__main__':
     keep_alive()
     bot.run(TOKEN)
